@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY etl/        ./etl/
 COPY analytics/  ./analytics/
 COPY bonus/      ./bonus/
+COPY nlq/        ./nlq/
 COPY orchestrate.py .
 COPY .env.template .
 

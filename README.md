@@ -2,13 +2,14 @@
 
 **What can a document store tell you about a developer community, and what can only a graph tell you?**
 
-This project loads 50,000 Stack Overflow questions into **MongoDB** and **Neo4j** and asks both the same kinds of questions. It adds **Redis** as a cache, and a **Groq-hosted LLM** turns plain-English questions into database queries, runs them, and summarizes what comes back.
+This project loads 50,000 Stack Overflow questions into **MongoDB** and **Neo4j** and asks both the same kinds of questions. On top sits a **natural-language query service**: ask a question in English, through a shell or a **REST API**, and a **Groq-hosted LLM** decides which database fits, writes the query, runs it under read-only guards, and summarizes the answer. **Redis** caches the answers.
 
 ![Python](https://img.shields.io/badge/Python_3.11-3776AB?style=flat-square&logo=python&logoColor=white)
 ![MongoDB](https://img.shields.io/badge/MongoDB_Atlas-47A248?style=flat-square&logo=mongodb&logoColor=white)
 ![Neo4j](https://img.shields.io/badge/Neo4j_Aura-4581C3?style=flat-square&logo=neo4j&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-DC382D?style=flat-square&logo=redis&logoColor=white)
 ![Groq](https://img.shields.io/badge/Groq_·_Llama_3.3_70B-F55036?style=flat-square)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 
 ---
@@ -21,8 +22,10 @@ This project loads 50,000 Stack Overflow questions into **MongoDB** and **Neo4j*
 | **MongoDB** | 50,000 question documents, answers embedded · 8 aggregation pipelines |
 | **Neo4j** | 20,000 questions → 143,072 nodes, 319,102 relationships · 4 Cypher analyses + 1 bonus |
 | **Redis** | Caches hot aggregation results as strings, hashes and sorted sets |
-| **LLM** | English → Cypher / MongoDB pipeline → run → plain-English insight (16 API calls in the recorded run) |
-| **Packaging** | One Docker image, 7 single-purpose Compose services |
+| **NL query service** | English → intent routing → schema-grounded Cypher or MongoDB pipeline → read-only run → insight · interactive shell + REST API |
+| **Caching** | Answers cached in Redis by normalized question (repeat questions skip the LLM and the database) |
+| **Packaging** | One Docker image, 8 single-purpose Compose services |
+| **Tests** | 17 pytest tests for routing, caching, safety guards and the API (fakes, no credentials needed) |
 
 ---
 
@@ -44,12 +47,13 @@ flowchart TB
         direction LR
         AGG["Aggregation pipelines<br/><b>what</b> is popular"]
         CY["Cypher traversals<br/><b>how</b> things connect"]
-        LLM["LLM query generator<br/>English → query → insight"]
+        LLM["NL query service<br/>route → query → insight"]
     end
 
     subgraph S4["④ Serve"]
         direction LR
         CACHE["Redis cache"]
+        API["REST API · shell"]
         OUT["JSON results"]
     end
 
@@ -62,22 +66,34 @@ flowchart TB
     AGG --> CACHE
     AGG --> OUT
     CY --> OUT
+    LLM <--> CACHE
+    LLM --> API
     LLM --> OUT
 ```
 
-### The LLM loop
+### The natural-language query loop
 
 ```mermaid
 sequenceDiagram
-    participant U as English question
-    participant G as Groq (Llama 3.3 70B)
-    participant DB as Neo4j / MongoDB
-    participant R as llm_evidence.json
+    participant U as User (API or shell)
+    participant C as Redis
+    participant L as Groq (Llama 3.3 70B)
+    participant DB as Neo4j or MongoDB
 
-    U->>G: "Which tags co-occur most with python?"
-    G-->>DB: generated Cypher or aggregation pipeline
-    DB-->>G: result rows
-    G-->>R: plain-English insight + prompt, query, rows, token counts
+    U->>C: "Which tags appear most with python?"
+    alt cached
+        C-->>U: stored answer
+    else not cached
+        U->>L: route: relationships → Neo4j, counts/trends → MongoDB
+        L-->>U: {"database": "neo4j", "reason": ...}
+        U->>L: write query (prompt includes the real schema)
+        L-->>U: Cypher / aggregation pipeline
+        U->>DB: run in a read-only session (write clauses refused)
+        DB-->>U: rows
+        U->>L: summarize rows
+        L-->>U: plain-English insight
+        U->>C: cache answer (TTL 1 h)
+    end
 ```
 
 ---
@@ -143,6 +159,48 @@ The graph holds 20,000 questions instead of 50,000. Aura Free caps a database at
 
 ---
 
+## Ask in plain English
+
+```bash
+python -m nlq.cli                                   # interactive shell
+python -m nlq.cli "Which tags co-occur most with python?"
+uvicorn nlq.api:app --reload                        # REST API on :8000, docs at /docs
+```
+
+```bash
+curl -X POST localhost:8000/ask -H 'Content-Type: application/json' \
+     -d '{"question": "Which year had the highest share of closed questions?"}'
+```
+
+```json
+{
+  "question": "Which year had the highest share of closed questions?",
+  "database": "mongodb",
+  "route_reason": "Rate over time across questions is an aggregation.",
+  "query": "[{\"$group\": ...}, {\"$limit\": 10}]",
+  "rows": [...],
+  "insight": "...",
+  "error": null,
+  "cached": false
+}
+```
+
+How it works (`nlq/engine.py`):
+
+- **Intent routing.** The LLM classifies each question: relationships and connections go to Neo4j, and counts, rankings and trends go to MongoDB. If the router's output is unusable, a keyword fallback decides. You can also force a database with `"database": "neo4j"`.
+- **Schema grounding.** The routing and query-writing prompts include the real graph and document schemas.
+- **Read-only guards.** Cypher runs in a `READ` session, and `CREATE`, `MERGE`, `DELETE`, `SET`, `DROP` and similar clauses are refused before execution. Pipelines are parsed as data (JSON or literal), never with `eval()`, and `$out` and `$merge` stages are refused.
+- **Caching.** Answers are stored in Redis under a hash of the normalized question, with a 1-hour TTL by default (`NLQ_CACHE_TTL`). A repeated question returns without calling the LLM or the database. Failed answers aren't cached.
+- **Failure handling.** Query errors come back in the `error` field with an honest summary. The service doesn't crash.
+
+`GET /health` reports which backends are connected, plus cache hits and misses.
+
+```bash
+pytest -q                        # 17 tests, no credentials needed
+```
+
+---
+
 ## Run it
 
 **You need:** Python 3.10+, Docker, a MongoDB Atlas M0 cluster, a Neo4j Aura Free instance and a Groq API key (all free tiers). You also need the [StackSample CSVs](https://www.kaggle.com/datasets/stackoverflow/stacksample) in `data/stacksample/`.
@@ -173,6 +231,7 @@ Or run each stage as its own container:
 docker compose run --rm mongo-loader
 docker compose run --rm neo4j-loader
 docker compose up mongo-analytics neo4j-analytics redis-cache llm-pipeline
+docker compose up -d api          # NL query API on localhost:8000
 ```
 
 `python orchestrate.py` starts Redis (Docker first, Homebrew as a fallback) and then runs the cache demo and the LLM pipeline. Add `--skip-llm` to skip the LLM step or `--no-cleanup` to leave Redis running.
@@ -184,7 +243,9 @@ docker compose up mongo-analytics neo4j-analytics redis-cache llm-pipeline
 ```
 etl/          load_mongodb.py · load_neo4j.py · verify.py
 analytics/    mongo_queries.py (8 pipelines) · neo4j_queries.py · cypher_queries.cypher (Browser-ready, incl. GDS degree centrality)
-bonus/        redis_cache.py · llm_query_gen.py
+nlq/          engine.py (routing, generation, guards, cache) · api.py (FastAPI) · cli.py · clients.py
+tests/        test_nlq.py
+bonus/        redis_cache.py · llm_query_gen.py (batch run that produced llm_evidence.json)
 orchestrate.py · Dockerfile · docker-compose.yml · requirements.txt · .env.template
 *_results.json · llm_evidence.json   ← outputs from a recorded run
 ```

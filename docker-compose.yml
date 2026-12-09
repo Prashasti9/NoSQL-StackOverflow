@@ -129,6 +129,27 @@ services:
       - "service=bonus"
       - "description=Groq end-to-end LLM query generation pipeline"
 
+  # Natural-language query API
+
+  api:
+    build: .
+    container_name: so_nlq_api
+    command: uvicorn nlq.api:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      - REDIS_HOST=redis
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - so_network
+    restart: unless-stopped
+    labels:
+      - "service=api"
+      - "description=REST API: English question -> routed query -> insight, cached in Redis"
+
 # Shared network (microservice communication)
 networks:
   so_network:
