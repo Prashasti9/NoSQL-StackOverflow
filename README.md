@@ -1,5 +1,9 @@
-# Stack Overflow, Two Ways: Documents vs. Graphs
+# Developer Knowledge Intelligence Platform
+### AI-Powered Natural Language Query System for Stack Overflow
 
+*Stack Overflow, Two Ways: Documents vs. Graphs*
+
+**Team:** Prashasti Srivastava, Pragnaya, and Rutuja
 **What can a document store tell you about a developer community, and what can only a graph tell you?**
 
 This project loads 50,000 Stack Overflow questions into **MongoDB** and **Neo4j** and asks both the same kinds of questions. On top sits a **natural-language query service**: ask a question in English, through a shell or a **REST API**, and a **Groq-hosted LLM** decides which database fits, writes the query, runs it under read-only guards, and summarizes the answer. **Redis** caches the answers.
